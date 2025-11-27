@@ -13,67 +13,122 @@ public class Main {
 
     private final Path sourceDir;
     private final Path classDir;
+
     private final Map<String, Long> lastModified = new ConcurrentHashMap<>();
+
     private final JavaCompiler compiler;
     private final StandardJavaFileManager fileManager;
 
-    // 🔥 ClassLoader NÃO é mais final
+    // 🔥 WatchService único
+    private WatchService watchService;
+
+    private final Map<WatchKey, Path> watchKeys = new HashMap<>();
+
     private CustomClassLoader currentLoader;
 
     public Main(String sourceDir, String classDir) {
         this.sourceDir = Paths.get(sourceDir).toAbsolutePath();
         this.classDir = Paths.get(classDir).toAbsolutePath();
+
         this.compiler = ToolProvider.getSystemJavaCompiler();
         this.fileManager = compiler.getStandardFileManager(null, null, null);
     }
 
     public void start() {
+        try {
+            watchService = FileSystems.getDefault().newWatchService();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+
+        registerAll(sourceDir);
+
         Thread watchThread = new Thread(this::watchForChanges, "FileWatcherThread");
         watchThread.setDaemon(true);
         watchThread.start();
 
-        System.out.println("Live reloader started. Watching directory: " + sourceDir);
+        System.out.println("Live reloader started. Watching directory (recursive): " + sourceDir);
     }
 
-    private void watchForChanges() {
-        try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
+    private void registerAll(final Path start) {
+        try {
+            Files.walk(start)
+                    .filter(Files::isDirectory)
+                    .forEach(dir -> {
+                        try {
+                            WatchKey key = dir.register(
+                                    watchService,
+                                    StandardWatchEventKinds.ENTRY_MODIFY,
+                                    StandardWatchEventKinds.ENTRY_CREATE
+                            );
 
-            sourceDir.register(watchService, StandardWatchEventKinds.ENTRY_MODIFY);
+                            watchKeys.put(key, dir);
+                            System.out.println("Watching: " + dir);
 
-            while (true) {
-                WatchKey key = watchService.take();
-
-                for (WatchEvent<?> event : key.pollEvents()) {
-                    if (event.kind() == StandardWatchEventKinds.ENTRY_MODIFY) {
-
-                        Path changedFile = (Path) event.context();
-
-                        if (changedFile.toString().endsWith(".java")) {
-                            compileAndReload(changedFile.getFileName().toString());
+                        } catch (IOException e) {
+                            throw new RuntimeException(e);
                         }
-                    }
-                }
+                    });
 
-                if (!key.reset()) break;
-            }
-
-        } catch (Exception e) {
+        } catch (IOException e) {
             e.printStackTrace();
         }
     }
 
-    private void compileAndReload(String fileName) throws Exception {
+    private void watchForChanges() {
+        while (true) {
+            WatchKey key;
 
-        String simpleName = fileName.replace(".java", "");
-        String fqcn = "org.example." + simpleName;
+            try {
+                key = watchService.take();
+            } catch (InterruptedException e) {
+                return;
+            }
 
-        Path javaFile = sourceDir.resolve(fileName);
+            Path dir = watchKeys.get(key);
+            if (dir == null) {
+                key.reset();
+                continue;
+            }
 
-        long lastMod = Files.getLastModifiedTime(javaFile).toMillis();
-        if (lastModified.containsKey(fqcn) && lastModified.get(fqcn) >= lastMod)
+            for (WatchEvent<?> event : key.pollEvents()) {
+
+                Path changed = dir.resolve((Path) event.context());
+
+                if (changed.toString().endsWith(".java")) {
+                    try {
+                        compileAndReloadFullPath(changed);
+                    } catch (Exception e) {
+                        e.printStackTrace();
+                    }
+                }
+            }
+
+            key.reset();
+        }
+    }
+
+    private void compileAndReloadFullPath(Path fullPath) throws Exception {
+
+        // Caminho relativo dentro de src/main/java
+        Path relative = sourceDir.relativize(fullPath);
+
+        IO.println("relative: " + relative);
+
+        // FQCN correto (sem duplicar org.example)
+        String fqcn = "org.example." + relative.toString()
+                .replace("/", ".")
+                .replace("\\", ".")
+                .replace(".java", "");
+
+
+        long lastMod = Files.getLastModifiedTime(fullPath).toMillis();
+
+        if (lastModified.containsKey(fqcn) && lastModified.get(fqcn) >= lastMod) {
             return;
+        }
 
-        boolean success = compile(javaFile);
+        boolean success = compile(fullPath);
 
         if (success) {
             lastModified.put(fqcn, lastMod);
@@ -107,14 +162,13 @@ public class Main {
     private void reloadClass(String fqcn) {
 
         try {
-            // 🔥 Sempre criar um classloader novo
             currentLoader = new CustomClassLoader();
 
             Class<?> cls = currentLoader.loadClass(fqcn);
 
             Method main = cls.getMethod("main", String[].class);
 
-            System.out.println("Running " + fqcn + "...");
+            System.out.println("\nRunning " + fqcn + "...");
             main.invoke(null, (Object) new String[0]);
 
         } catch (Exception e) {
@@ -122,7 +176,6 @@ public class Main {
         }
     }
 
-    // 🔥 CustomClassLoader novo por reload
     private class CustomClassLoader extends ClassLoader {
 
         @Override

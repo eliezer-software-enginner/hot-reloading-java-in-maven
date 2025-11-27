@@ -2,7 +2,7 @@ package org.example.dir_teste;
 
 public class Hy {
 
-    static void main() {
-        IO.println("digo hy");
+    public static void main(String[] args) {
+        IO.println("digo hey");
     }
 }
