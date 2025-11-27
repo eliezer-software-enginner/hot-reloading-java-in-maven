@@ -19,12 +19,13 @@ public class Main {
     private final JavaCompiler compiler;
     private final StandardJavaFileManager fileManager;
 
-    // 🔥 WatchService único
     private WatchService watchService;
 
     private final Map<WatchKey, Path> watchKeys = new HashMap<>();
 
     private CustomClassLoader currentLoader;
+
+    private final String packageName = "org.example";
 
     public Main(String sourceDir, String classDir) {
         this.sourceDir = Paths.get(sourceDir).toAbsolutePath();
@@ -41,6 +42,7 @@ public class Main {
             throw new RuntimeException(e);
         }
 
+        // Registra recursivamente tudo no início
         registerAll(sourceDir);
 
         Thread watchThread = new Thread(this::watchForChanges, "FileWatcherThread");
@@ -52,23 +54,22 @@ public class Main {
 
     private void registerAll(final Path start) {
         try {
-            Files.walk(start)
-                    .filter(Files::isDirectory)
-                    .forEach(dir -> {
-                        try {
-                            WatchKey key = dir.register(
-                                    watchService,
-                                    StandardWatchEventKinds.ENTRY_MODIFY,
-                                    StandardWatchEventKinds.ENTRY_CREATE
-                            );
+            Files.walk(start).filter(Files::isDirectory).forEach(this::registerDir);
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
 
-                            watchKeys.put(key, dir);
-                            System.out.println("Watching: " + dir);
+    private void registerDir(Path dir) {
+        try {
+            WatchKey key = dir.register(
+                    watchService,
+                    StandardWatchEventKinds.ENTRY_MODIFY,
+                    StandardWatchEventKinds.ENTRY_CREATE
+            );
 
-                        } catch (IOException e) {
-                            throw new RuntimeException(e);
-                        }
-                    });
+            watchKeys.put(key, dir);
+            System.out.println("Watching: " + dir);
 
         } catch (IOException e) {
             e.printStackTrace();
@@ -93,8 +94,16 @@ public class Main {
 
             for (WatchEvent<?> event : key.pollEvents()) {
 
-                Path changed = dir.resolve((Path) event.context());
+                WatchEvent.Kind<?> kind = event.kind();
+                Path name = (Path) event.context();
+                Path changed = dir.resolve(name);
 
+                // Se for diretório criado, precisamos começar a observar ele também
+                if (kind == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(changed)) {
+                    registerAll(changed);
+                }
+
+                // Se for arquivo Java, compila e recarrega
                 if (changed.toString().endsWith(".java")) {
                     try {
                         compileAndReloadFullPath(changed);
@@ -110,17 +119,14 @@ public class Main {
 
     private void compileAndReloadFullPath(Path fullPath) throws Exception {
 
-        // Caminho relativo dentro de src/main/java
         Path relative = sourceDir.relativize(fullPath);
 
         IO.println("relative: " + relative);
 
-        // FQCN correto (sem duplicar org.example)
-        String fqcn = "org.example." + relative.toString()
+        String fqcn = packageName + "." + relative.toString()
                 .replace("/", ".")
                 .replace("\\", ".")
                 .replace(".java", "");
-
 
         long lastMod = Files.getLastModifiedTime(fullPath).toMillis();
 
@@ -181,7 +187,7 @@ public class Main {
         @Override
         public Class<?> loadClass(String name) throws ClassNotFoundException {
 
-            if (name.startsWith("org.example")) {
+            if (name.startsWith(packageName)) {
                 try {
                     Path classFile = classDir.resolve(name.replace(".", "/") + ".class");
 
